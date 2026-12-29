@@ -52,6 +52,7 @@ image.composite.clean-plate: Make a clean background plate from three photos
 image.composite.merge-exposures: Merge photo exposures for an HDR look
 image.composite.panorama: Stitch photos into a panorama
 image.composite.text: Add text to an image
+image.convert.paint-by-numbers: Turn a photo into a paint-by-numbers page
 image.convert.relief: Turn a photo into a 3D relief or lithophane
 image.enhance.low-light: Brighten a low-light photo
 image.filter.edge-detect: Detect image edges
@@ -75,6 +76,7 @@ vector.convert.dxf: Convert SVG to DXF
 vector.convert.emf: Convert SVG to EMF
 vector.convert.eps: Convert SVG to EPS
 vector.convert.pdf: Convert SVG to PDF
+vector.convert.shadow-sculpture: Make a 3D object that casts different shadows
 vector.convert.to-svg: Convert artwork to SVG
 vector.icon.to-png-badge: Make a PNG badge from an SVG
 vector.render.raster: Convert SVG to PNG

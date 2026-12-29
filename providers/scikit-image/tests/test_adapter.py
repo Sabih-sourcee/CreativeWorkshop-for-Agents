@@ -2,13 +2,18 @@
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from xml.etree import ElementTree
 
 from PIL import ExifTags, Image, ImageChops, ImageCms, ImageDraw, ImageOps, ImageStat
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))       # tests run isolated: name our own folder
+from test_screen_print import ScreenPrintTests  # noqa: E402,F401
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
@@ -53,6 +58,54 @@ class ScikitImageTests(AdapterTestCase):
 
         pw = self.invoke("image.geometry.perspective@1", {"corners": "", "width": 120, "height": 80})["result"]["outputs"]["image"]
         self.assertEqual((pw["props"]["width"], pw["props"]["height"]), (120, 80))
+
+    def test_compressed_tiff_is_read_like_a_plain_one(self):
+        scene = Image.open(IMG).convert("RGB").resize((96, 64))
+        plain = os.path.join(self.tmp, "plain.tif")
+        scene.save(plain)
+
+        def made(capability, path, port="image"):
+            reply = self.invoke(capability, {}, path)
+            self.assertIn("result", reply, reply.get("error", {}).get("message"))
+            return reply["result"]["outputs"][port]
+
+        for compression in ("tiff_lzw", "tiff_adobe_deflate", "packbits", "jpeg"):
+            with self.subTest(compression=compression):
+                path = os.path.join(self.tmp, compression + ".tif")
+                scene.save(path, compression=compression)
+                for capability in ("image.filter.denoise@1", "image.filter.edge-detect@1", "image.geometry.perspective@1"):
+                    out = Image.open(made(capability, path)["path"])
+                    self.assertEqual(out.size, (96, 64))
+                    if compression != "jpeg":       # the others store every pixel exactly
+                        self.assertEqual(out.tobytes(), Image.open(made(capability, plain)["path"]).tobytes())
+                self.assertIn("sharpness_score", made("image.analyze.sharpness@1", path, "report")["props"])
+
+        # A phone holds the picture sideways and notes the turn. It is turned once, not twice.
+        for turn in (3, 6, 8):
+            with self.subTest(turn=turn):
+                paths = []
+                for name, options in (("stored", {}), ("packed", {"compression": "tiff_lzw"})):
+                    paths.append(os.path.join(self.tmp, f"{name}{turn}.tif"))
+                    scene.save(paths[-1], exif=self.turned(turn), **options)
+                stored, packed = (Image.open(made("image.filter.denoise@1", path)["path"]) for path in paths)
+                self.assertEqual(packed.size, (96, 64) if turn == 3 else (64, 96))
+                self.assertEqual(packed.tobytes(), stored.tobytes())
+
+        # Fine grays, a palette and a clear colour survive the other reader.
+        deep, loose = os.path.join(self.tmp, "deep.tif"), os.path.join(self.tmp, "loose.tif")
+        grays = Image.linear_gradient("L").resize((64, 64)).convert("I;16").point(lambda v: v * 257)
+        grays.save(deep, compression="tiff_lzw")
+        grays.save(loose)
+        self.assertEqual(Image.open(made("image.filter.denoise@1", deep)["path"]).tobytes(),
+                         Image.open(made("image.filter.denoise@1", loose)["path"]).tobytes())
+        few = os.path.join(self.tmp, "few.tif")
+        scene.quantize(16).save(few, compression="tiff_lzw")
+        self.assertEqual(Image.open(made("image.filter.denoise@1", few)["path"]).mode, "RGB")
+
+    def turned(self, orientation):
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = orientation
+        return exif
 
     def straighten(self, photo, *corners):
         return self.call(*({"method": "invoke", "params": {
@@ -705,6 +758,265 @@ class DeblurTests(AdapterTestCase):
         out = Image.open(self.restored(path, size=2))
         self.assertEqual(out.getchannel("A").tobytes(), clear.getchannel("A").tobytes())
         self.assertIn("too large for a picture of 150 x 110", self.restored(path, size=50))
+
+
+class SurfaceMapTests(AdapterTestCase):
+    """Shapes whose slopes are known, painted as height."""
+
+    def maps(self, gray, name="texture.png", **settings):
+        import numpy as np
+        path = os.path.join(self.tmp, name)
+        Image.fromarray(np.clip(np.asarray(gray) * 255, 0, 255).astype(np.uint8)).save(path)
+        reply = self.invoke("material.texture.maps@1", settings, path)
+        if "error" in reply:
+            return reply["error"]["message"]
+        return {name: np.asarray(Image.open(out["path"])) for name, out in reply["result"]["outputs"].items()}
+
+    @staticmethod
+    def dome(size=256):
+        import numpy as np
+        y, x = np.mgrid[:size, :size] / (size - 1) * 2 - 1
+        return np.exp(-(x * x + y * y) * 6) * 0.8 + 0.1
+
+    def test_a_dome_faces_outwards_on_every_side(self):
+        made = self.maps(self.dome(), strength=4)
+        normal, middle = made["normal"].astype(int), 128
+        self.assertEqual(normal.shape, (256, 256, 3))
+        self.assertGreater(made["height"].max(), 60000)            # 16 bits
+        self.assertGreater(normal[middle, 170, 0], 140)       # the right side faces right
+        self.assertLess(normal[middle, 86, 0], 115)
+        self.assertGreater(normal[86, middle, 1], 140)        # the upper side faces up
+        self.assertLess(normal[170, middle, 1], 115)
+        self.assertTrue((abs(normal[middle, middle] - (128, 128, 255)) <= 3).all())
+        length = ((normal / 127.5 - 1) ** 2).sum(axis=2) ** 0.5
+        self.assertLess(abs(length - 1).max(), 0.02)
+
+    def test_invert_strength_and_the_other_direction_of_green(self):
+        plain, dent = self.maps(self.dome(), strength=4)["normal"].astype(int), self.maps(self.dome(), strength=4, invert=True)["normal"].astype(int)
+        self.assertLess(abs(plain[..., :2] + dent[..., :2] - 255).max(), 3)
+        unreal = self.maps(self.dome(), strength=4, green="down")["normal"].astype(int)
+        self.assertLess(abs(plain[..., 1] + unreal[..., 1] - 255).max(), 2)
+        self.assertTrue((plain[..., 0] == unreal[..., 0]).all())
+        deep = self.maps(self.dome(), strength=10)["normal"].astype(int)
+        self.assertGreater(deep[128, 170, 0], plain[128, 170, 0] + 15)
+
+    def test_a_larger_photo_of_the_same_texture_looks_the_same(self):
+        small, large = self.maps(self.dome(128), smooth=0)["normal"], self.maps(self.dome(512), smooth=0)["normal"]
+        for at in ((32, 64), (64, 90), (80, 50)):
+            one, two = small[at].astype(int), large[at[0] * 4 + 2, at[1] * 4 + 2].astype(int)
+            self.assertLess(abs(one - two).max(), 8, at)
+
+    def test_a_tileable_texture_keeps_edges_that_fit(self):
+        import numpy as np
+        y, x = np.mgrid[:128, :128] / 128 * 2 * np.pi
+        waves = 0.5 + 0.3 * np.sin(3 * x + 1) * np.cos(2 * y + 0.5)
+        moved = np.roll(waves, (40, 57), axis=(0, 1))
+        first, second = self.maps(waves), self.maps(moved)
+        for name in ("normal", "height", "occlusion"):
+            shifted = np.roll(first[name], (40, 57), axis=(0, 1)).astype(int)
+            limit = 300 if name == "height" else 2
+            self.assertLessEqual(abs(shifted - second[name].astype(int)).max(), limit, name)
+
+    def test_cracks_are_shaded_and_a_plain_picture_is_refused(self):
+        import numpy as np
+        stones = np.full((256, 256), 0.7)
+        stones[:, 120:130] = stones[60:70] = 0.2
+        shade = self.maps(stones)["occlusion"].astype(int)
+        self.assertLess(shade[200, 125], shade[200, 40] - 60)
+        self.assertGreater(shade[200, 40], 240)
+        self.assertIn("one even brightness", self.maps(np.full((64, 64), 0.5)))
+        lit = np.linspace(0.2, 0.8, 256)[None].repeat(256, 0)      # light from one side is not a ramp
+        rough = lit + np.random.default_rng(1).normal(0, 0.05, (256, 256))
+        height = self.maps(rough, tileable=False)["height"].astype(float)
+        self.assertLess(abs(height[:, 64:96].mean() - height[:, 160:192].mean()), 0.06 * 65535)
+
+
+class PaintByNumbers(AdapterTestCase):
+    CAP = "image.convert.paint-by-numbers@1"
+
+    def draw(self, picture, name="photo.png", save=None, **settings):
+        path = os.path.join(self.tmp, name)
+        picture.save(path, **(save or {}))
+        made = self.invoke(self.CAP, settings, path)["result"]["outputs"]["vector"]
+        with open(made["path"], encoding="utf-8") as f:
+            svg = f.read()
+        return svg, made["props"], {group.get("id"): group for group in ElementTree.fromstring(svg)}
+
+    @staticmethod
+    def flag():
+        """Red on the left, blue on the right, and a yellow spot across the middle."""
+        picture = Image.new("RGB", (300, 200), (200, 30, 30))
+        pen = ImageDraw.Draw(picture)
+        pen.rectangle((150, 0, 300, 200), fill=(30, 40, 180))
+        pen.ellipse((110, 60, 190, 140), fill=(250, 220, 60))
+        return picture
+
+    @staticmethod
+    def points(path):
+        """The corners and curve ends of a path, as (x, y)."""
+        numbers = [float(n) for n in re.findall(r"-?[\d.]+", path)]
+        return list(zip(numbers[::2], numbers[1::2]))
+
+    def middle(self, path):
+        across, down = zip(*self.points(path))
+        return (min(across) + max(across)) / 2, (min(down) + max(down)) / 2
+
+    def same_drawing(self, one, other):
+        """Whether two paths show the same signs, whatever their place and size."""
+        if [piece.count("L") for piece in one.split("M")] != [piece.count("L") for piece in other.split("M")]:
+            return False
+        scaled = []
+        for points in (self.points(one), self.points(other)):
+            left, top = (min(values) for values in zip(*points))
+            height = max(y for _, y in points) - top
+            scaled.append([((x - left) / height, (y - top) / height) for x, y in points])
+        return all(math.dist(a, b) < 0.03 for a, b in zip(*scaled))
+
+    def test_every_area_gets_the_number_of_its_paint(self):
+        svg, props, groups = self.draw(self.flag())
+        self.assertEqual(props, {"colors": 3, "areas": 3})
+        boxes = [box.get("fill") for box in groups["key"] if box.tag.endswith("rect")]
+        self.assertEqual(len(boxes), 3)
+        wanted = [(250, 220, 60), (200, 30, 30), (30, 40, 180)]        # the lightest first
+        for box, colour in zip(boxes, wanted):
+            found = [int(box[n:n + 2], 16) for n in (1, 3, 5)]
+            self.assertLess(max(abs(a - b) for a, b in zip(found, colour)), 12, box)
+        self.assertNotIn("<text", svg)          # needs no font to print the same everywhere
+
+        # In the key each number is written first, then "#" and the six signs of the code.
+        keys = [path.get("d") for path in groups["key"] if path.tag.endswith("path")]
+        digits = ["M" + key.split("M")[1] for key in keys]
+        numbers = [number.get("d") for number in groups["numbers"]]
+        self.assertEqual(len(numbers), 3)
+        for number in numbers:
+            x, y = (value * 300 / 200 for value in self.middle(number))      # from millimetres to the picture
+            shown = [n for n, digit in enumerate(digits, 1) if self.same_drawing(digit, number)]
+            self.assertEqual(shown, [1 if math.dist((x, y), (150, 100)) < 40 else 2 if x < 150 else 3], (x, y))
+
+    def test_the_key_tells_the_code_of_each_paint(self):
+        """The strokes of 0 to F are read back from the key of a page with every one of them."""
+        colours = ["#012345", "#6789AB", "#CDEF01"]
+        picture = Image.new("RGB", (300, 100))
+        for n, colour in enumerate(colours):
+            picture.paste(colour, (n * 100, 0, n * 100 + 100, 100))
+        _, _, groups = self.draw(picture)
+        boxes = [box.get("fill") for box in groups["key"] if box.tag.endswith("rect")]
+        written = [path.get("d") for path in groups["key"] if path.tag.endswith("path")]
+        sys.path.insert(0, os.path.dirname(ADAPTER))
+        import paint_by_numbers
+        self.assertEqual({sign for box in boxes for sign in box}, set("#0123456789ABCDEF"))
+        for n, (box, path) in enumerate(zip(boxes, written), 1):
+            number, code = (paint_by_numbers._write(text, 0, 0, 6) for text in (str(n), box))
+            cut = number.count("M") + 1
+            pieces = path.split("M")
+            self.assertTrue(self.same_drawing("M".join(pieces[:cut]), number), n)
+            self.assertTrue(self.same_drawing("M" + "M".join(pieces[cut:]), code), box)
+
+    def test_a_border_is_drawn_once(self):
+        """Three borders meet the edge or each other in four places: 4 pieces inside and the frame, cut at its corners."""
+        _, _, groups = self.draw(self.flag())
+        self.assertEqual(groups["lines"][0].get("d").count("M"), 4 + 6)
+
+    def test_small_things_join_their_surroundings_unless_asked_for(self):
+        picture = self.flag()
+        ImageDraw.Draw(picture).ellipse((30, 30, 34, 34), fill=(255, 255, 255))       # 3 mm on a page of 200 mm
+        self.assertEqual(self.draw(picture, smallest_area=8)[1]["areas"], 3)
+        self.assertEqual(self.draw(picture, smallest_area=2)[1]["areas"], 4)
+
+    def test_finished_shows_the_paints_without_lines_and_numbers(self):
+        _, props, groups = self.draw(self.flag(), show="finished", key=False)
+        self.assertEqual(set(groups) - {None}, {"areas"})
+        self.assertEqual(len(groups["areas"]), props["areas"])
+        boxes = {}
+        for area in groups["areas"]:
+            self.assertTrue(area.get("d").endswith("Z"))
+            across, down = zip(*self.points(area.get("d")))
+            boxes[area.get("fill")[1] + area.get("fill")[5]] = [round(v) for v in (min(across), min(down), max(across), max(down))]
+        # red: C81E1E, blue: 1E28B4, yellow: FADC3C, each with the box it fills
+        found = {name[0]: box for name, box in boxes.items()}
+        self.assertEqual(set(found), {"C", "1", "F"})
+        for name, wanted in {"C": (0, 0, 100, 133), "1": (100, 0, 200, 133), "F": (73, 40, 127, 93)}.items():
+            self.assertLess(max(abs(a - b) for a, b in zip(found[name], wanted)), 2, (name, found[name]))
+
+    def test_borders_flow(self):
+        """The spot is a circle. Steps between pixels would make its outline a quarter longer."""
+        _, _, groups = self.draw(self.flag(), show="finished")
+        spot = next(area for area in groups["areas"] if area.get("fill").startswith("#F"))
+        points = self.points(spot.get("d"))
+        away = [math.dist(point, (100, 66.67)) for point in points]
+        self.assertLess(max(away) - min(away), 1.5)
+        self.assertGreater(len(points), 12)
+
+    def test_a_part_behind_a_narrow_neck_has_its_own_number(self):
+        picture = Image.new("RGB", (400, 200), "white")
+        pen = ImageDraw.Draw(picture)
+        pen.ellipse((40, 40, 160, 160), fill="navy")
+        pen.ellipse((240, 40, 360, 160), fill="navy")
+        pen.rectangle((150, 98, 250, 102), fill="navy")
+        _, props, groups = self.draw(picture, smallest_area=8)
+        dark = [n for n in groups["numbers"] if 45 < self.middle(n.get("d"))[1] < 55]
+        self.assertEqual(sorted(round(self.middle(n.get("d"))[0], -1) for n in dark), [50, 150])
+
+    def test_wide_colours_become_screen_colours(self):
+        """The same bytes mean another colour in another profile: here red and green have changed places."""
+        icc = bytearray(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+        for n in range(int.from_bytes(icc[128:132], "big")):
+            at = 132 + 12 * n
+            swap = {b"rXYZ": b"gXYZ", b"gXYZ": b"rXYZ"}.get(bytes(icc[at:at + 4]))
+            if swap:
+                icc[at:at + 4] = swap
+        for name, profile, wanted in (("swapped", bytes(icc), "#00"), ("damaged", b"RGB " * 9, "#FF")):
+            with self.subTest(name):
+                _, _, groups = self.draw(Image.new("RGB", (60, 60), (255, 0, 0)), save={"icc_profile": profile})
+                self.assertEqual(groups["key"][0].get("fill")[:3], wanted)
+
+    def test_the_number_of_paints_is_a_limit_and_no_two_look_the_same(self):
+        fade = Image.linear_gradient("L").resize((240, 160))
+        for most in (2, 5, 60):
+            with self.subTest(most=most):
+                svg, props, groups = self.draw(fade, colors=most)
+                self.assertLessEqual(props["colors"], most)
+                paints = [box.get("fill") for box in groups["key"] if box.tag.endswith("rect")]
+                self.assertEqual(len(set(paints)), props["colors"])
+                shades = [int(paint[1:3], 16) for paint in paints]
+                self.assertTrue(all(a - b > 5 for a, b in zip(shades, shades[1:])), shades)
+
+    def test_the_page_is_as_large_as_asked_and_upright(self):
+        turned = Image.Exif()
+        turned[ExifTags.Base.Orientation] = 6
+        svg, _, _ = self.draw(self.flag(), "photo.jpg", {"exif": turned}, size=300, key=False)
+        width, height = (float(value) for value in re.findall(r'(?:width|height)="([\d.]+)mm"', svg))
+        self.assertAlmostEqual(height, 300, delta=1)
+        self.assertAlmostEqual(width, 200, delta=1)
+
+    def test_transparent_parts_are_white_paper(self):
+        picture = Image.new("RGBA", (200, 200), (255, 0, 0, 0))
+        ImageDraw.Draw(picture).rectangle((50, 50, 150, 150), fill=(0, 90, 200, 255))
+        _, props, groups = self.draw(picture)
+        self.assertEqual(props["areas"], 2)
+        self.assertEqual(groups["key"][0].get("fill"), "#FFFFFF")
+
+    def test_the_page_fits_on_a4_and_us_letter(self):
+        for shape in ((300, 400), (400, 300), (300, 300), (225, 400), (80, 400)):
+            with self.subTest(shape):
+                noise = Image.effect_noise((12, 12), 120).resize(shape, Image.Resampling.NEAREST)
+                svg, _, _ = self.draw(ImageOps.colorize(noise, "navy", "yellow", "red"))
+                short, long = sorted(float(value) for value in re.findall(r'(?:width|height)="([\d.]+)mm"', svg)[:2])
+                self.assertLessEqual(short, 202)
+                self.assertLessEqual(long, 270)
+
+    def test_odd_pictures(self):
+        noise = Image.effect_noise((120, 90), 90)
+        for name, picture in {"one pixel": Image.new("RGB", (1, 1), "red"), "a thread": noise.resize((400, 1)),
+                              "plain": Image.new("L", (90, 60), 128), "noise": noise}.items():
+            with self.subTest(name):
+                svg, props, groups = self.draw(picture, smallest_area=3)
+                self.assertGreaterEqual(len(groups["numbers"]), props["areas"])
+                self.assertNotIn("nan", svg)
+
+    def test_the_same_photo_gives_the_same_page(self):
+        with Image.open(IMG) as picture:
+            self.assertEqual(self.draw(picture)[0], self.draw(picture)[0])
 
 
 if __name__ == "__main__":

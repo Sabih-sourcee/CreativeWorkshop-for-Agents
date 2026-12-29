@@ -15,7 +15,10 @@ import unittest
 import zipfile
 import zlib
 
-from PIL import Image, ImageCms, ImageDraw, ImageEnhance, ImageOps
+from PIL import Image, ImageChops, ImageCms, ImageDraw, ImageEnhance, ImageOps, ImageStat
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_sheet_panels import SheetPanelsTest  # noqa: E402,F401
 
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
 
@@ -870,6 +873,57 @@ class Adapter(unittest.TestCase):
                     self.assertIn("single-frame", result["error"]["data"]["message"])
                     self.assertFalse(os.path.exists(os.path.join(self.dir, "image.png")))
 
+    def test_picture_edits_reject_animations_before_writing(self):
+        frames = [Image.new("RGB", (8, 8), c) for c in ("red", "blue")]
+        for ext in ("gif", "webp"):
+            path = os.path.join(self.dir, f"moving.{ext}")
+            frames[0].save(path, save_all=True, append_images=frames[1:], duration=100)
+            for capability, settings in (("image.adjust.grayscale", {}), ("image.filter.blur", {"radius": 2}),
+                                         ("image.filter.glitch", {}), ("image.composite.border", {})):
+                with self.subTest(ext=ext, capability=capability):
+                    result = self.invoke(capability, settings, path)
+                    self.assertNotIn("result", result)
+                    self.assertIn("single-frame", result["error"]["data"]["message"])
+                    self.assertFalse(os.path.exists(os.path.join(self.dir, "image.png")))
+
+    def mpo(self, size, kind=0):
+        """A 32 by 16 photo with a second picture. The kind is the type that the file gives the second one."""
+        path = os.path.join(self.dir, "phone.jpg")
+        turned = Image.Exif()
+        turned[274] = 6
+        Image.new("RGB", (32, 16), "red").save(path, "MPO", save_all=True, append_images=[Image.new("RGB", size, "blue")], exif=turned)
+        with open(path, "rb") as f:
+            data = f.read()
+        entry = data.index(b"MPF\0") + 4 + 50 + 16       # behind the table's head and the entry of the photo itself
+        self.assertEqual(data[entry - 16:entry - 12], (0x030000).to_bytes(4, "little"))
+        with open(path, "wb") as f:
+            f.write(data[:entry] + kind.to_bytes(4, "little") + data[entry + 4:])
+        with Image.open(path) as photo:
+            self.assertEqual((photo.format, photo.n_frames), ("MPO", 2))
+        return path
+
+    def test_pictures_accept_phone_photos_with_a_preview(self):
+        for name, size, kind in (("small picture", (8, 4), 0), ("preview as large as the photo", (32, 16), 0x010001)):
+            path = self.mpo(size, kind)
+            for capability, settings in (("image.adjust.invert", {}), ("image.geometry.auto-orient", {}),
+                                         ("image.format.convert", {"format": "png", "quality": 90})):
+                with self.subTest(name, capability=capability):
+                    out = self.invoke(capability, settings, path)["result"]["outputs"]["image"]
+                    self.assertEqual((out["props"]["width"], out["props"]["height"]), (16, 32))    # turned as it says
+
+    def test_pictures_reject_a_second_view(self):
+        views = (("same size", (32, 16), 0), ("one side as long", (32, 8), 0), ("larger", (64, 32), 0),
+                 ("stereo", (8, 4), 0x020002), ("panorama", (8, 4), 0x020001), ("unknown", (8, 4), 0x050000))
+        for name, size, kind in views:
+            path = self.mpo(size, kind)
+            for capability, settings in (("image.adjust.invert", {}), ("image.geometry.auto-orient", {}),
+                                         ("image.format.convert", {"format": "png", "quality": 90})):
+                with self.subTest(name, capability=capability):
+                    result = self.invoke(capability, settings, path)
+                    self.assertNotIn("result", result)
+                    self.assertIn("single-frame", result["error"]["data"]["message"])
+                    self.assertFalse(os.path.exists(os.path.join(self.dir, "image.png")))
+
     def test_format_conversion_rejects_multipage_tiff_before_writing(self):
         path = os.path.join(self.dir, "pages.tiff")
         pages = [Image.new("RGB", (8, 8), color) for color in ("red", "green", "blue")]
@@ -1254,6 +1308,49 @@ class Adapter(unittest.TestCase):
                 for y in (10, 30, 49):
                     for got, expected in zip(sharp.getpixel((x, y)), want):
                         self.assertAlmostEqual(got, expected, delta=3, msg=f"width {width} at {x},{y}")
+
+    def test_float_pictures_keep_their_brightness(self):
+        def saved(*values):
+            path = os.path.join(self.dir, "height.tif")
+            image = Image.new("F", (len(values), 1))
+            image.putdata(values)
+            image.save(path)
+            return path
+
+        def values(out):
+            image = _open_copy(out["result"]["outputs"]["image"]["path"])
+            return list((image if image.mode.startswith("I;16") else image.convert("L")).get_flattened_data())
+
+        for numbers in ((0, 0.25, 1), (-0.01, 0.25, 1.5), (-0.125, 0.25, 2)):
+            with self.subTest(numbers=numbers):
+                path = saved(*numbers)
+                self.assertEqual(values(self.invoke("image.adjust.grayscale@1", path=path)), [0, 64, 255])
+                self.assertEqual(values(self.invoke("image.adjust.invert@1", path=path)), [255, 191, 0])
+                out = values(self.invoke("image.format.convert@1", {"format": "png", "quality": 90}, path))    # 16 bits
+                for got, want in zip(out, (0, 16384, 65535)):
+                    self.assertAlmostEqual(got, want, delta=1)
+        path = saved(0, 0.25, 1)
+        same = _open_copy(self.invoke("image.format.convert@1", {"format": "tiff", "quality": 90}, path)["result"]["outputs"]["image"]["path"])
+        self.assertEqual((same.mode, list(same.get_flattened_data())), ("F", [0, 0.25, 1]))
+        # The range does not depend on the picture: a highlight that is too bright is an error, not another scale.
+        for numbers in ((0, 0.25, 2.01), (0, 63.75, 255), (-0.13, 0.25, 1), (0, 1e9, 1)):
+            for capability, settings in (("image.adjust.grayscale@1", {}), ("image.format.convert@1", {"format": "png", "quality": 90})):
+                with self.subTest(numbers=numbers, capability=capability):
+                    self.assertIn("black is 0 and white is 1", self.invoke(capability, settings, saved(*numbers))["error"]["message"])
+        for odd in (float("nan"), float("inf"), float("-inf")):
+            for numbers in ((0, odd, 1), (odd, 0, 1), (0, 1, odd), (odd, odd, odd)):
+                with self.subTest(numbers=numbers):
+                    self.assertIn("not numbers", self.invoke("image.adjust.grayscale@1", path=saved(*numbers))["error"]["message"])
+
+    def test_properties_describe_a_float_picture_as_it_is(self):
+        path = os.path.join(self.dir, "depth.tif")
+        for numbers in ((0, 0.25, 1), (0, 80.5, 1200), (0, float("nan"), 1)):
+            image = Image.new("F", (3, 1))
+            image.putdata(numbers)
+            image.save(path)
+            with self.subTest(numbers=numbers):
+                props = self.invoke("image.analyze.properties@1", path=path)["result"]["outputs"]["properties"]["props"]
+                self.assertEqual((props["mode"], props["width"], props["source_format"]), ("F", 3, "tiff"))
 
     def test_gray_pictures_drop_an_rgb_profile(self):
         srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
@@ -1906,6 +2003,71 @@ class Adapter(unittest.TestCase):
             with open(path, "rb") as f:
                 results.append(f.read())
         self.assertEqual(results[0], results[1])
+
+    def sheet(self, image, **settings):
+        reply = self.invoke("image.composite.print-sheet@1", settings, self.png("portrait.png", image))
+        if "error" in reply:
+            return reply["error"]["message"], None
+        out = reply["result"]["outputs"]["image"]
+        return _open_copy(out["path"]), out["props"]
+
+    @staticmethod
+    def blocks(sheet, colour):
+        """Where the photos lie: the runs of a colour along a row, and along a column, through their middle."""
+        found = []
+        mask = Image.eval(ImageChops.difference(sheet, Image.new("RGB", sheet.size, colour)).convert("L"),
+                          lambda v: 255 if v < 3 else 0)
+        box = mask.getbbox()
+        for line in (mask.crop((0, box[1] + 5, mask.width, box[1] + 6)), mask.crop((box[0] + 5, 0, box[0] + 6, mask.height))):
+            values, runs = line.tobytes() + b"\0", []
+            for i, value in enumerate(values):
+                if value and (not i or not values[i - 1]):
+                    runs.append([i, i])
+                elif not value and i and values[i - 1]:
+                    runs[-1][1] = i
+            found.append(runs)
+        return found
+
+    def test_print_sheet_has_exact_sizes(self):
+        sheet, props = self.sheet(Image.new("RGB", (900, 900), (200, 30, 60)))
+        self.assertEqual((sheet.size, round(sheet.info["dpi"][0])), ((1181, 1772), 300))
+        self.assertEqual((props["copies"], props["columns"], props["rows"]), (6, 2, 3))
+        across, down = self.blocks(sheet, (200, 30, 60))
+        self.assertEqual((len(across), len(down)), (2, 3))
+        self.assertTrue(all(b - a == 413 for a, b in across) and all(b - a == 531 for a, b in down))     # 35 x 45 mm
+        self.assertAlmostEqual(across[1][0] - across[0][1], 35, delta=1)           # 3 mm between them
+        self.assertAlmostEqual(across[0][0], sheet.width - across[-1][1], delta=1)
+        self.assertAlmostEqual(down[0][0], sheet.height - down[-1][1], delta=1)
+
+    def test_print_sheet_turns_the_paper_and_counts(self):
+        red = Image.new("RGB", (300, 300), "red")
+        sheet, props = self.sheet(red, width=60, height=40, paper="4x6in", cut_marks=False, gap=0, margin=0)
+        self.assertEqual((sheet.size, props["copies"]), ((1200, 1800), 3) if sheet.width < sheet.height else ((1800, 1200), 4))
+        self.assertEqual(self.sheet(red, copies=3)[1]["rows"], 2)
+        self.assertEqual(self.sheet(red, copies=1)[1]["columns"], 1)
+        self.assertIn("holds 6", self.sheet(red, copies=20)[0])
+        self.assertIn("does not fit", self.sheet(red, width=400, height=400)[0])
+        self.assertIn("both", self.sheet(red, width=40)[0])
+        self.assertIn("two pixels", self.sheet(red, width=0.01, height=20, copies=1)[0])
+        self.assertIn("500", self.sheet(red, width=1, height=1, gap=0)[0])
+
+    def test_print_sheet_crops_without_stretching(self):
+        tall = Image.new("RGB", (350, 900), "white")
+        ImageDraw.Draw(tall).ellipse((75, 0, 275, 200), fill="blue")            # a head at the very top
+        kept, _ = self.sheet(tall, keep="top", cut_marks=False, copies=1)
+        x0, y0, x1, y1 = ImageOps.invert(kept.convert("L")).getbbox()
+        self.assertAlmostEqual(x1 - x0, y1 - y0, delta=2)
+        cut, props = self.sheet(tall, keep="bottom", cut_marks=False, copies=1)
+        self.assertIsNone(ImageOps.invert(cut.convert("L")).point(lambda v: 255 if v > 3 else 0).getbbox())
+        self.assertAlmostEqual(props["photo_detail_dpi"], 254, delta=2)          # 350 pixels over 35 mm
+
+    def test_print_sheet_marks_stay_off_the_photos_and_clear_parts_are_paper(self):
+        sheet, _ = self.sheet(Image.new("RGBA", (350, 450), (0, 0, 0, 0)), copies=1)
+        marks = ImageOps.invert(sheet.convert("L"))
+        left, top, right, bottom = marks.getbbox()
+        self.assertIsNone(marks.crop((left + 45, top + 45, right - 45, bottom - 45)).getbbox())
+        self.assertAlmostEqual(right - left, 413 + 2 * 44, delta=4)
+        self.assertIsNone(ImageOps.invert(self.sheet(Image.new("RGB", (35, 45), "white"), cut_marks=False)[0].convert("L")).getbbox())
 
 
 if __name__ == "__main__":

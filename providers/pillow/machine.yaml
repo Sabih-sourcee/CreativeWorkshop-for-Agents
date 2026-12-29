@@ -21,6 +21,7 @@ fusable: false
 
 bindings:
   - image.geometry.scale@1
+  - image.composite.print-sheet@1
   - image.geometry.resize@1
   - image.geometry.rotate@1
   - image.geometry.crop@1
@@ -29,6 +30,7 @@ bindings:
   - image.geometry.auto-orient@1
   - image.geometry.pad@1
   - image.geometry.slice@1
+  - image.segment.sheet-panels@1
   - image.web.icon-set@1
   - image.animated.extract-frames@1
   - image.animated.assemble@1
@@ -70,7 +72,7 @@ bindings:
   - design.brand.apply-kit@1
   - material.texture.channel-pack@1
 
-version: 0.3.0
+version: 0.4.0
 status: experimental
 license: Apache-2.0           # this adapter; Pillow itself is MIT-CMU
 maintainers: []

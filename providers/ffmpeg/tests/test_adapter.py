@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,7 @@ import camera  # noqa: E402
 import adapter  # noqa: E402
 import speed_ramp  # noqa: E402
 import camera_move  # noqa: E402
+import slideshow  # noqa: E402
 import edit_blueprint as edits  # noqa: E402
 import subtitle_sync  # noqa: E402
 
@@ -38,6 +40,21 @@ def face(path, start=0.0, end=4.0, size=60):
     """A face whose middle is at path(t), seen eight times a second."""
     times = [start + n / 8 for n in range(int((end - start) * 8) + 1)]
     return [(t, path(t) - size / 2, path(t) + size / 2) for t in times]
+
+
+class SlideshowPlanTests(unittest.TestCase):
+    def test_beats_are_rounded_one_by_one_so_a_long_song_does_not_drift(self):
+        beats = [n * 0.3013 for n in range(1, 600)]
+        runs = slideshow.plan(3, fps=30, seconds=1, beats=beats, music=200)
+        starts = [sum(frames for _, frames in runs[:n]) for n in range(1, len(runs))]
+        self.assertLessEqual(max(abs(start / 30 - beat) for start, beat in zip(starts, beats)), 1 / 60 + 1e-9)
+
+    def test_first_beat_and_beats_per_picture_choose_the_changes(self):
+        runs = slideshow.plan(2, fps=10, seconds=1, every=2, first=2, beats=[1, 2, 3, 4, 5], music=6)
+        self.assertEqual(runs, [(0, 20), (1, 20), (0, 20)])
+
+    def test_without_music_every_picture_is_shown_once(self):
+        self.assertEqual(slideshow.plan(3, fps=10, seconds=1.5), [(0, 15), (1, 15), (2, 15)])
 
 
 class CameraTests(unittest.TestCase):
@@ -307,6 +324,19 @@ class FFmpegAdapterTests(unittest.TestCase):
                                                      "-ac", "1", "-f", "s16le", "-"])
                     return max(map(abs, array.array("h", heard)))
                 self.assertLess(loudest(sound - 0.05, sound), loudest(sound - 0.8, sound - 0.6) / 5)
+
+    def test_audio_fade_out_longer_than_the_sound_still_ends_in_silence(self):
+        for seconds, fade_out in ((0.4, 1.5), (0.4, 60), (0.1, 0.25), (1.0, 0.25)):
+            with self.subTest(seconds=seconds, fade_out=fade_out):
+                sound = os.path.join(self.tmp, "brief.wav")
+                subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=440:r=48000:d={seconds}", sound], check=True)
+                res = self.invoke("audio.edit.fade@1", "audio", sound, {"fade_in": 0, "fade_out": fade_out})
+                heard = array.array("h", subprocess.check_output(
+                    [FFMPEG, "-v", "error", "-i", res["result"]["outputs"]["audio"]["path"], "-f", "s16le", "-"]))
+                self.assertEqual(len(heard), round(seconds * 48000))
+                start, end = max(map(abs, heard[:480])), max(map(abs, heard[-48:]))
+                self.assertGreater(start, 3500)             # it begins at full volume
+                self.assertLess(end, start / 20)            # and the last thousandth of a second is nearly silent
 
     def test_every_split_clip_has_the_length_asked_for(self):
         for rate in ("24", "30", "30000/1001"):
@@ -1025,6 +1055,31 @@ class FFmpegAdapterTests(unittest.TestCase):
                     self.assertAlmostEqual(flash, expected, delta=0.1)
                     self.assertAlmostEqual(beep, expected, delta=0.1)
 
+    def test_sound_that_starts_later_keeps_its_place_when_extracted(self):
+        for name in ("late.mp4", "late.ts", "late.mkv"):
+            clip = self.flash_and_beep(name)
+            for fmt in ("wav", "mp3"):
+                with self.subTest(name=name, format=fmt):
+                    audio = self.invoke("video.audio.extract@1", "video", clip, {"format": fmt})["result"]["outputs"]["audio"]["path"]
+                    heard = subprocess.check_output([FFMPEG, "-v", "error", "-i", audio, "-ar", "8000", "-ac", "1", "-f", "u8", "-"])
+                    # The beep is at 2 seconds in the video, so captions made from this sound fit the picture.
+                    self.assertAlmostEqual(next(n for n, level in enumerate(heard) if level > 150) / 8000, 2, delta=0.1)
+                    self.assertAlmostEqual(len(heard) / 8000, 4, delta=0.15)
+        only_sound = os.path.join(self.tmp, "beep.m4a")
+        audio = self.invoke("video.audio.extract@1", "video", only_sound)["result"]["outputs"]["audio"]["path"]
+        heard = subprocess.check_output([FFMPEG, "-v", "error", "-i", audio, "-ar", "8000", "-ac", "1", "-f", "u8", "-"])
+        self.assertAlmostEqual(next(n for n, level in enumerate(heard) if level > 150) / 8000, 0.5, delta=0.1)
+
+    def test_sound_that_starts_later_stays_with_the_picture_played_backwards(self):
+        for name in ("late.mp4", "late.ts"):
+            clip = self.flash_and_beep(name)
+            for mode, expected in (("reverse", 0), ("boomerang", 2)):
+                with self.subTest(name=name, mode=mode):
+                    video = self.invoke("video.timeline.reverse@1", "video", clip, {"mode": mode})["result"]["outputs"]["video"]["path"]
+                    flash, beep = self.flash_and_beep_times(video)
+                    self.assertAlmostEqual(flash, expected, delta=0.1)
+                    self.assertAlmostEqual(beep, expected, delta=0.1)
+
     def test_stack_ends_with_the_picture_when_sound_is_longer_or_shorter(self):
         short = os.path.join(self.tmp, "stack-short.mp4")
         subprocess.run([
@@ -1150,6 +1205,97 @@ class FFmpegAdapterTests(unittest.TestCase):
         res = self.invoke("video.timeline.loop@1", "video", path, settings)
         self.assertIn("result", res, res)
         return res["result"]["outputs"]["video"]
+
+    def still(self, name, colour, size="160x120"):
+        path = os.path.join(self.tmp, name)
+        subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", f"color={colour}:size={size}",
+                        "-frames:v", "1", path], check=True, capture_output=True)
+        return path
+
+    def slideshow(self, pictures, inputs=None, **settings):
+        extra = {name: {"path": path, "format": os.path.splitext(path)[1][1:]} for name, path in (inputs or {}).items()}
+        settings = {"extra_images": ",".join(pictures[1:]), "punch": 0, **settings}
+        return self.invoke("video.timeline.slideshow@1", "image", pictures[0], settings, extra_inputs=extra)
+
+    def beats_file(self, name, times):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"beats_sec": times}, f)
+        return path
+
+    def test_slideshow_shows_each_picture_for_the_given_seconds(self):
+        pictures = [self.still("red.png", "red"), self.still("lime.png", "lime"), self.still("blue.png", "blue")]
+        res = self.slideshow(pictures, seconds=0.5)
+        self.assertIn("result", res, res)
+        video = res["result"]["outputs"]["video"]
+        self.assertEqual((video["props"]["width"], video["props"]["height"]), (160, 120))
+        self.assertAlmostEqual(video["props"]["duration"], 1.5, delta=0.05)
+        self.assertFalse(video["props"]["has_audio"])
+        for seconds, colour in ((0.2, (255, 0, 0)), (0.7, (0, 255, 0)), (1.2, (0, 0, 255))):
+            self.assertColor(self.pixels(video["path"], seconds, (80, 60))[0], colour)
+
+    def test_slideshow_changes_on_the_beat_and_lasts_as_long_as_the_music(self):
+        pictures = [self.still("red.png", "red"), self.still("lime.png", "lime")]
+        music = os.path.join(self.tmp, "music.wav")
+        subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "sine=duration=2", music],
+                       check=True, capture_output=True)
+        beats = self.beats_file("beats.json", [0.3, 0.6, 1.4])
+        res = self.slideshow(pictures, {"audio": music, "beats": beats})
+        self.assertIn("result", res, res)
+        video = res["result"]["outputs"]["video"]
+        self.assertAlmostEqual(video["props"]["duration"], 2.0, delta=0.05)
+        self.assertTrue(video["props"]["has_audio"])
+        self.assertEqual(video["props"]["changes"], 3)
+        red, lime = (255, 0, 0), (0, 255, 0)
+        # just before and just after each beat; the pictures repeat in order
+        for seconds, colour in ((0.23, red), (0.34, lime), (0.53, lime), (0.64, red), (1.34, red), (1.44, lime)):
+            self.assertColor(self.pixels(video["path"], seconds, (80, 60))[0], colour)
+
+    def test_slideshow_zooms_at_a_change_and_settles(self):
+        first = self.still("black.png", "black")
+        framed = os.path.join(self.tmp, "framed.png")
+        subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "color=black:size=160x120,drawbox=x=10:y=0:w=6:h=120:color=white:t=fill",
+                        "-frames:v", "1", framed], check=True, capture_output=True)
+        res = self.slideshow([first, framed], seconds=0.5, punch=0.2)
+        self.assertIn("result", res, res)
+        path = res["result"]["outputs"]["video"]["path"]
+        # the stripe starts at x=10; while the picture is zoomed in it sits further left
+        self.assertLess(self.pixels(path, 0.5, (14, 60))[0][0], 100)
+        self.assertGreater(self.pixels(path, 0.9, (14, 60))[0][0], 180)
+
+    def test_slideshow_drift_zooms_slowly_into_a_picture(self):
+        framed = os.path.join(self.tmp, "drift.png")
+        subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "color=black:size=160x120,drawbox=x=20:y=0:w=6:h=120:color=white:t=fill",
+                        "-frames:v", "1", framed], check=True, capture_output=True)
+        res = self.slideshow([framed], seconds=2, drift=0.2)
+        self.assertIn("result", res, res)
+        path = res["result"]["outputs"]["video"]["path"]
+        # the stripe starts at x=20 and moves out from the middle as the picture grows
+        self.assertGreater(self.pixels(path, 0, (23, 60))[0][0], 180)
+        self.assertLess(self.pixels(path, 1.9, (23, 60))[0][0], 100)
+
+    def test_slideshow_limits_large_photos_without_squaring_them(self):
+        self.assertEqual(slideshow.dimensions(6000, 4000, 0, 0), (3840, 2560))
+        self.assertEqual(slideshow.dimensions(4000, 6000, 0, 0), (2560, 3840))
+        self.assertEqual(slideshow.dimensions(6000, 4000, 0, 720), (1080, 720))
+
+    def test_slideshow_cover_and_contain_keep_the_asked_size(self):
+        wide = self.still("wide.png", "red", "320x120")
+        for fit, corner in (("cover", (255, 0, 0)), ("contain", (0, 0, 0))):
+            res = self.slideshow([wide], fit=fit, width=160, height=120, seconds=0.2)
+            self.assertIn("result", res, res)
+            self.assertColor(self.pixels(res["result"]["outputs"]["video"]["path"], 0, (5, 5))[0], corner)
+
+    def test_slideshow_says_why_it_cannot_be_made(self):
+        picture = self.still("red.png", "red")
+        for res, code in (
+                (self.slideshow([picture, os.path.join(self.tmp, "gone.png")]), "video.no-picture"),
+                (self.slideshow([picture], {"beats": self.beats_file("empty.json", [])}), "video.bad-beats"),
+                (self.slideshow([picture], {"audio": picture}), "video.no-sound"),
+                (self.slideshow([picture], {"beats": self.beats_file("far.json", [900.0])}), "video.too-long")):
+            self.assertEqual(res["error"]["data"]["code"], code, res)
 
     def test_loop_blends_the_end_into_the_beginning(self):
         source = self.ramp("loop-source.mp4")
@@ -2236,6 +2382,26 @@ class FFmpegAdapterTests(unittest.TestCase):
                 self.assertAlmostEqual(peaks[0], peaks[1], delta=0.01)
                 self.assertAlmostEqual(peaks[0], peaks[2], delta=0.01)
 
+    def test_mono_made_stereo_is_as_loud_on_both_sides_as_it_was(self):
+        for codec in ("pcm_s16le", "pcm_s24le", "pcm_f32le"):
+            with self.subTest(codec=codec):
+                path = os.path.join(self.tmp, f"one-{codec}.wav")
+                subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1,volume=12dB",
+                                "-ac", "1", "-c:a", codec, path], check=True)
+                before = array.array("f", subprocess.check_output([FFMPEG, "-v", "error", "-i", path, "-f", "f32le", "-"]))
+                res = self.invoke("audio.format.channels@1", "audio", path, {"channels": 2})
+                out = res["result"]["outputs"]["audio"]
+                after = array.array("f", subprocess.check_output([FFMPEG, "-v", "error", "-i", out["path"], "-f", "f32le", "-"]))
+                left, right = after[0::2], after[1::2]
+                self.assertEqual(left, right)
+                self.assertEqual(len(left), len(before))
+                self.assertAlmostEqual(max(left), max(before), delta=max(before) * 0.01)
+                # Back to one channel it is the recording that went in.
+                back = self.invoke("audio.format.channels@1", "audio", out["path"], {"channels": 1})
+                again = array.array("f", subprocess.check_output(
+                    [FFMPEG, "-v", "error", "-i", back["result"]["outputs"]["audio"]["path"], "-f", "f32le", "-"]))
+                self.assertAlmostEqual(max(again), max(before), delta=max(before) * 0.01)
+
     def test_normalize_keeps_the_input_sample_rate(self):
         res = self.invoke("audio.master.normalize@1", "audio", self.audio)
         self.assertEqual(res["result"]["outputs"]["audio"]["props"]["sample_rate"], 16000)
@@ -2698,6 +2864,28 @@ class FFmpegAdapterTests(unittest.TestCase):
         start = next(i for i, value in enumerate(sound) if abs(value) > 1600)
         self.assertAlmostEqual(start / 48000, 0.5, delta=0.001)
         self.assertLessEqual(max(map(abs, sound)), 16500)  # -6 dB
+
+    def test_a_thumbnail_can_be_taken_while_the_last_picture_is_on_screen(self):
+        def level(reply):
+            still = subprocess.check_output([FFMPEG, "-v", "error", "-i", reply["result"]["outputs"]["image"]["path"],
+                                             "-vf", "scale=1:1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            return round(still[0], -1)
+
+        # Four pictures, each brighter than the one before. Every one is shown for a second, or for a thirtieth.
+        for rate, name, times in ((1, "slides.mp4", (3, 3.5, 3.99)), (1, "slides.mkv", (3.5,)), (1, "slides.ts", (3.5,)),
+                                  (30, "quick.mp4", (0.11, 0.125)), (0.2, "slow.mp4", (15.5, 19.9))):
+            clip = os.path.join(self.tmp, name)
+            subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i",
+                            f"nullsrc=s=64x64:r={rate}:d={4 / rate},geq=lum='50*(N+1)':cb=128:cr=128",
+                            "-pix_fmt", "yuv420p", clip], check=True)
+            for at in times:
+                with self.subTest(name=name, at=at):
+                    self.assertAlmostEqual(level(self.invoke("video.frames.thumbnail@1", "video", clip, {"time": at})), 200, delta=10)
+            small = self.invoke("video.frames.thumbnail@1", "video", clip, {"time": times[-1], "width": 32})
+            self.assertEqual(small["result"]["outputs"]["image"]["props"]["width"], 32)
+            for late in (4 / rate, 4 / rate + 1):
+                with self.subTest(name=name, late=late):
+                    self.assertIn("no frame at", self.invoke("video.frames.thumbnail@1", "video", clip, {"time": late})["error"]["message"])
 
     def test_times_past_the_end_are_rejected(self):
         for cap, port, path, settings in (
@@ -5061,6 +5249,111 @@ class GreenScreenTests(VideoFixture):
             self.key(plain)
         with self.assertRaisesRegex(adapter.Stop, "close to gray"):
             self.key(plain, {"color": "#808080"})
+
+
+class BeforeAfterTests(VideoFixture):
+    """The first version is red, the second blue, so each point shows which of them is seen."""
+
+    def still(self, name, color, size="160x90"):
+        return self.clip(name, "-f", "lavfi", "-i", f"color={color}:s={size}", "-frames:v", "1")
+
+    def film(self, name, color, seconds=2.0, size="160x90", tone=0):
+        sound = ["-f", "lavfi", "-i", f"sine={tone}:d={seconds}"] if tone else []
+        return self.clip(name, "-f", "lavfi", "-i", f"color={color}:s={size}:d={seconds}:r=20", *sound, "-pix_fmt", "yuv420p")
+
+    def compare(self, before, after, video=False, **settings):
+        settings = {"before_label": "", "after_label": "", **settings}
+        make = adapter.video_composite_before_after if video else adapter.image_effects_before_after
+        return make(before, settings, tempfile.mkdtemp(dir=self.dir), after)["video"]
+
+    def shares(self, video, down=False):
+        """How much of the picture still shows the first version, for every frame."""
+        wide, high = (1, 90) if down else (160, 1)
+        # Stay away from the round handle in the middle of the line.
+        crop = "crop=8:90:0:0" if down else "crop=160:8:0:0"
+        data = subprocess.run([FFMPEG, "-v", "error", "-i", video["path"], "-vf", f"{crop},scale={wide}:{high}:flags=area,format=rgb24",
+                               "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+        count = wide * high
+        return [sum(data[at + n * 3] > 150 and data[at + n * 3 + 2] < 100 for n in range(count)) / count for at in range(0, len(data), count * 3)]
+
+    def test_the_line_goes_there_and_back(self):
+        red, blue = self.still("a.png", "red"), self.still("b.png", "blue")
+        for down in (False, True):
+            video = self.compare(red, blue, sweep=1, hold=0.5, fps=20, direction="down" if down else "sideways")
+            self.assertEqual((video["props"]["width"], video["props"]["height"], video["props"]["has_audio"]), (160, 90, False))
+            seen = self.shares(video, down)
+            self.assertEqual(len(seen), 60)
+            for at, share in ((0, 1), (9, 1), (20, 0.5), (31, 0), (39, 0), (50, 0.5), (59, 1)):
+                self.assertAlmostEqual(seen[at], share, delta=0.06, msg=f"picture {at}")
+            self.assertEqual(seen[10:30], sorted(seen[10:30], reverse=True))
+
+    def test_once_and_middle(self):
+        red, blue = self.still("a.png", "red"), self.still("b.png", "blue")
+        once = self.shares(self.compare(red, blue, movement="once", sweep=1, hold=0.5, fps=20))
+        self.assertEqual(len(once), 40)
+        self.assertAlmostEqual(once[0], 1, delta=0.03)
+        self.assertAlmostEqual(once[-1], 0, delta=0.03)
+        still = self.shares(self.compare(red, blue, movement="middle", duration=1, fps=10))
+        self.assertEqual(len(still), 10)
+        self.assertTrue(all(abs(share - 0.5) < 0.05 for share in still))
+
+    def test_a_short_video_still_shows_both_versions(self):
+        for movement, last in (("back-and-forth", 1), ("once", 0)):
+            video = self.compare(self.film("a.mp4", "red", 1), self.film("b.mp4", "blue", 2), True, movement=movement)
+            self.assertAlmostEqual(video["props"]["duration"], 1, delta=0.1)
+            seen = self.shares(video)
+            self.assertGreater(seen[0], 0.95)
+            self.assertLess(min(seen), 0.03)
+            self.assertAlmostEqual(seen[-1], last, delta=0.1)
+
+    def test_the_sound_that_was_asked_for(self):
+        low, high = self.film("a.mp4", "red", 1, tone=300), self.film("b.mp4", "blue", 1, tone=1200)
+
+        def crossings(video):
+            data = array.array("h", subprocess.run([FFMPEG, "-v", "error", "-i", video["path"], "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                                                   capture_output=True, check=True).stdout)
+            return sum((a < 0) != (b < 0) for a, b in zip(data[4000:12000], data[4001:12001]))
+        self.assertAlmostEqual(crossings(self.compare(low, high, True)), 1200, delta=40)
+        self.assertAlmostEqual(crossings(self.compare(low, high, True, sound="before")), 300, delta=20)
+        self.assertFalse(self.compare(low, high, True, sound="none")["props"]["has_audio"])
+        mute = self.compare(low, self.film("c.mp4", "blue", 1), True)
+        self.assertEqual((mute["props"]["sound_from"], mute["props"]["has_audio"]), ("before", True))
+
+    def test_the_bigger_version_sets_the_size(self):
+        small, big = self.still("a.png", "red"), self.still("b.png", "blue", "640x360")
+        props = self.compare(small, big, duration=0.2)["props"]
+        self.assertEqual((props["width"], props["height"], props["cropped"]), (640, 360, False))
+        props = self.compare(small, big, duration=0.2, largest_side=300)["props"]
+        self.assertEqual((props["width"], props["height"]), (300, 168))
+        self.assertTrue(self.compare(small, self.still("c.png", "blue", "200x200"), duration=0.2)["props"]["cropped"])
+
+    def test_labels_and_a_cutout_on_white(self):
+        cutout = self.clip("cut.png", "-f", "lavfi", "-i", "color=green@0:s=320x180,format=rgba", "-frames:v", "1")
+        red = self.still("a.png", "red", "320x180")
+        plain = self.compare(red, cutout, movement="middle", duration=0.2)
+        words = self.compare(red, cutout, movement="middle", duration=0.2, before_label="It's 50%: raw", after_label="B\\W")
+        picture, named = (self.pixels(video["path"], 32, 18)[0] for video in (plain, words))
+        self.assertTrue(all(value > 245 for value in picture[4 * 32 + 28][:3]), picture[4 * 32 + 28])
+        self.assertNotEqual(picture[32 + 2], named[32 + 2])
+        self.assertNotEqual(picture[32 + 29], named[32 + 29])
+
+    def test_a_phone_photo_stands_upright(self):
+        photo = self.still("a.jpg", "red", "300x200")
+        with open(photo, "rb") as f:
+            data = f.read()
+        turned = b"Exif\0\0MM\0*" + struct.pack(">IHHHIHHI", 8, 1, 0x0112, 3, 1, 6, 0, 0)
+        with open(photo, "wb") as f:
+            f.write(data[:2] + b"\xff\xe1" + struct.pack(">H", len(turned) + 2) + turned + data[2:])
+        props = self.compare(photo, self.still("b.png", "blue", "200x300"), duration=0.2)["props"]
+        self.assertEqual((props["width"], props["height"], props["cropped"]), (200, 300, False))
+
+    def test_an_animation_and_a_sound_file_are_refused(self):
+        red = self.still("a.png", "red")
+        moving = self.clip("m.gif", "-f", "lavfi", "-i", "testsrc=s=64x64:d=1:r=5")
+        with self.assertRaisesRegex(adapter.Stop, "second picture is an animation"):
+            self.compare(red, moving)
+        with self.assertRaisesRegex(adapter.Stop, "second file has no picture"):
+            self.compare(self.film("a.mp4", "red"), self.clip("s.wav", "-f", "lavfi", "-i", "sine=d=1"), True)
 
 
 if __name__ == "__main__":
