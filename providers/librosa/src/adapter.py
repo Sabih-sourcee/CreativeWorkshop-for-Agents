@@ -1,4 +1,4 @@
-"""librosa provider: speaks provider-protocol@1 for musical beat, tempo, pitch and key analysis and for matching two recordings."""
+"""librosa provider: speaks provider-protocol@1 for musical beat, tempo, pitch and key analysis, for fitting music to a length and for matching two recordings."""
 import json
 import os
 import subprocess
@@ -14,8 +14,10 @@ import numpy as np
 import soundfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
+import fit_music  # noqa: E402
 import melody_drums  # noqa: E402
 import mic_sync  # noqa: E402
+import multicam  # noqa: E402
 
 PROVIDER = "librosa"
 
@@ -202,13 +204,17 @@ HANDLERS = {
     "audio.analyze.tempo": analyze_tempo,
     "audio.analyze.pitch": analyze_pitch,
     "audio.analyze.key": analyze_key,
+    "audio.edit.fit-length": fit_music.fit,
     "audio.separate.melody-drums": separate_melody_drums,
 }
 VIDEO_HANDLERS = {"video.audio.sync": mic_sync.sync}
+ARCHIVE_HANDLERS = {"video.timeline.multicam": multicam.invoke}
 
 
 def invoke(params):
     cap = params["capability"].split("@")[0]
+    if cap in ARCHIVE_HANDLERS:
+        return {"outputs": ARCHIVE_HANDLERS[cap](params["inputs"], params["settings"], params["output_dir"])}
     if cap in VIDEO_HANDLERS:
         inputs = params["inputs"]
         return {"outputs": VIDEO_HANDLERS[cap](inputs["video"]["path"], inputs["audio"]["path"],
@@ -221,7 +227,7 @@ def invoke(params):
 
 def describe(_params):
     return {"provider": PROVIDER, "upstream_version": librosa.__version__,
-            "bindings": [f"{k}@1" for k in (*HANDLERS, *VIDEO_HANDLERS)]}
+            "bindings": [f"{k}@1" for k in (*HANDLERS, *VIDEO_HANDLERS, *ARCHIVE_HANDLERS)]}
 
 
 METHODS = {"describe": describe, "invoke": invoke}
@@ -245,7 +251,7 @@ def main():
                 resp = _error(rid, "protocol.unknown-method", f"unknown method {req.get('method')!r}", "use describe or invoke")
             else:
                 resp = {"jsonrpc": "2.0", "id": rid, "result": method(req.get("params") or {})}
-        except mic_sync.Stop as exc:
+        except (mic_sync.Stop, fit_music.Stop) as exc:
             resp = _error(rid, exc.code, str(exc), exc.fix)
         except LookupError as exc:
             resp = _error(rid, "provider.unsupported", f"librosa does not implement {exc}", "check machine.yaml bindings")
