@@ -1,7 +1,9 @@
 """Select objects in a picture with SAM 2.1: by a click, by a box, or by name.
 
 SAM 2.1 only knows places. For names, OWLv2 first finds a box around every match.
+The same finder also lists those boxes, with a score, when only the places are wanted.
 """
+import json
 import os
 
 import numpy as np
@@ -241,3 +243,36 @@ def segment_text(source, settings, output_dir, files):
                    "image.segment.prompt")
     strength = _select(opened[0], files, boxes=[box for _, _, box in found])
     return _save(opened, strength, settings, output_dir)
+
+
+def _as_names(value):
+    if isinstance(value, (list, tuple)):
+        value = ",".join(str(item) for item in value)
+    return names("" if value is None else str(value))
+
+
+def _pixel_box(box, size):
+    width, height = size
+    left, top, right, bottom = box
+    x = max(0, min(width, int(round(left))))
+    y = max(0, min(height, int(round(top))))
+    return {"x": x, "y": y,
+            "width": max(0, min(width, int(round(right))) - x),
+            "height": max(0, min(height, int(round(bottom))) - y)}
+
+
+def detect_objects(source, settings, output_dir, files):
+    """Labelled boxes for the named objects. A missing object is left out, not invented."""
+    picture = open_picture(source)[0]
+    wanted = _as_names(settings.get("objects"))
+    found = find(picture, wanted, float(settings.get("confidence", 0.35)), files)
+    limit = int(settings.get("limit", 50))
+    items = [{"label": label, "score": round(float(score), 4), "box": _pixel_box(box, picture.size)}
+             for label, score, box in found[:limit]]
+    path = os.path.join(output_dir, "objects.json")
+    payload = {"width": picture.width, "height": picture.height, "count": len(items), "objects": items}
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(payload, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+    return {"outputs": {"objects": {"path": path, "format": "json", "props": {
+        "width": picture.width, "height": picture.height, "count": len(items)}}}}

@@ -45,6 +45,7 @@ image.adjust.levels: Adjust image levels
 image.adjust.white-balance: Adjust white balance
 image.analyze.ask: Ask a question about an image
 image.analyze.codes: Read QR codes and barcodes
+image.analyze.detect-objects: Find named objects and their boxes
 image.analyze.duplicates: Find duplicate photos
 image.analyze.font-identify: Identify a font in an image
 image.color.match: Match colours between photos

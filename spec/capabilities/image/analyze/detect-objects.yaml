@@ -1,0 +1,12 @@
+capability: image.analyze.detect-objects
+version: 1.0.0
+summary: Find objects in a picture and list a labelled box and score for each.
+inputs:
+  image: { type: Image, primary: true }
+outputs:
+  objects: { type: Data, primary: true, description: "JSON with the picture size and a list of {label, score, box: {x, y, width, height}} in pixels; the list is empty when nothing matches" }
+settings:
+  objects:    { type: string, description: "what to look for, a list of words or short phrases, separated by commas, for example: dog, red car, logo" }
+  confidence: { type: number, minimum: 0, maximum: 1, default: 0.35, description: "the lowest score to keep, from 0 to 1; lower finds more and makes more mistakes" }
+  limit:      { type: integer, minimum: 1, maximum: 100, default: 50, description: "the most boxes to return" }
+deterministic: true

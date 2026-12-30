@@ -1,7 +1,7 @@
 machine: transformers
 kind: provider
 implements: provider-protocol@1
-summary: Relative depth, and selecting objects in pictures, using pinned Transformers models. A download of about 900 MB.
+summary: Relative depth, selecting objects, and listing named objects in pictures, using pinned Transformers models. A download of about 900 MB.
 
 upstream:
   repo: https://github.com/huggingface/transformers
@@ -74,6 +74,7 @@ fusable: false
 
 bindings:
   - image.analyze.depth@1
+  - image.analyze.detect-objects@1
   - image.segment.prompt@1
   - image.segment.text@1
 

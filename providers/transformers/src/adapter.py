@@ -1,4 +1,4 @@
-"""Transformers provider: relative depth, and selecting objects, on the CPU."""
+"""Transformers provider: relative depth, selecting objects, and listing named objects, on the CPU."""
 import json
 import os
 import sys
@@ -15,6 +15,7 @@ CAPABILITY = "image.analyze.depth@1"
 OBJECTS = {
     "image.segment.prompt@1": objects.segment_prompt,
     "image.segment.text@1": objects.segment_text,
+    "image.analyze.detect-objects@1": objects.detect_objects,
 }
 MODEL_FILES = "depth-anything-v2-small"
 _PROCESSOR = None

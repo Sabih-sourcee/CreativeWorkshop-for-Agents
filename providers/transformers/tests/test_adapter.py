@@ -13,6 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "..", "src")]
 import adapter  # noqa: E402
 from test_objects import TestWithModels, TestWithoutModels  # noqa: E402,F401
+from test_detect import TestDetectWithModels, TestDetectWithoutModels  # noqa: E402,F401
 
 
 class FakeTorch:

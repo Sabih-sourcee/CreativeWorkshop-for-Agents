@@ -89,6 +89,7 @@ FIRST = {
     "title behind a person": "video.effects.text-behind-subject",
     "straighten a crooked photo": "image.geometry.straighten",
     "brighten faces": "image.adjust.brighten-faces",
+    "list boxes around objects": "image.analyze.detect-objects",
     "select an object by name": "image.segment.text",
     "select the object under a click": "image.segment.prompt",
     "fix a blurry photo": "image.restore.deblur",

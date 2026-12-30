@@ -76,6 +76,7 @@ CAPABILITY_FIXTURES = {
     "video.effects.text-behind-subject": os.path.join(ROOT, "conformance", "fixtures", "video", "face.mp4"),
     "video.transform.reframe-smart": os.path.join(ROOT, "conformance", "fixtures", "video", "face.mp4"),
     "image.segment.text": os.path.join(ROOT, "conformance", "fixtures", "image", "face.png"),
+    "image.analyze.detect-objects": os.path.join(ROOT, "conformance", "fixtures", "image", "face.png"),
     "image.analyze.text": os.path.join(ROOT, "conformance", "fixtures", "image", "text-sample.png"),
     "image.animated.optimize": os.path.join(ROOT, "conformance", "fixtures", "image", "anim.gif"),
     "image.animated.extract-frames": os.path.join(ROOT, "conformance", "fixtures", "image", "anim.gif"),
@@ -105,6 +106,7 @@ EXTRA_FIXTURES = {      # when a second input needs more than any file of its ty
     "video.timeline.apply-edit-blueprint": {
         "blueprint": os.path.join(ROOT, "conformance", "fixtures", "data", "edit-blueprint.json"),
     },
+    "image.analyze.detect-objects": {"objects": "person"},
 }
 
 
